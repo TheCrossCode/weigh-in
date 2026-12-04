@@ -1,7 +1,7 @@
 // Network-first for the app shell so updates land immediately; cache is the offline fallback.
 // `cache: 'no-cache'` makes every fetch revalidate with the server (a cheap 304 when unchanged)
 // instead of reusing GitHub Pages' 10-minute HTTP cache, which kept installed copies stale.
-const CACHE = 'weigh-in-v14';
+const CACHE = 'weigh-in-v15';
 const ASSETS = [
   './', './index.html', './styles.css', './app.js', './manifest.webmanifest',
   './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png',

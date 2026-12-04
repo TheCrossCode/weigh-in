@@ -147,7 +147,9 @@ button.unit { padding: 4px 2px; }
 .tabbar {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 10;
   display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
-  padding: 6px 28px calc(env(safe-area-inset-bottom) + 6px);
+  /* Sit the buttons partly inside the home-indicator area (like native tab bars) instead of fully
+     above it: 34pt inset − 14 = 20pt, which still clears the indicator line (~bottom 13pt). */
+  padding: 6px 28px max(6px, calc(env(safe-area-inset-bottom) - 14px));
   background: rgba(10, 10, 13, .86);
   -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px);
   border-top: 1px solid var(--line);
