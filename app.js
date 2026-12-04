@@ -50,7 +50,7 @@ const del = (s, k) => tx(s, 'readwrite', (st) => st.delete(k));
 /* ---------------- state + helpers ---------------- */
 
 const state = {
-  logs: [], programs: [], unit: loadPref('unit', null), open: new Set(), pick: null,
+  logs: [], programs: [], unit: loadPref('unit', null), open: new Set(), pick: null, pt: new Map(), pview: new Map(),
   range: loadPref('range', 'month'), offset: 0,
 };
 if (state.unit !== 'lb' && state.unit !== 'kg') state.unit = /^en-(US|LR|MM)/i.test(navigator.language || '') ? 'lb' : 'kg';
@@ -104,6 +104,21 @@ function migrated(l) {
 }
 const byOrder = (a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.time - b.time);
 
+// Where each entry sits on a chart's time axis: the middle of its day, so dots line up with the
+// day labels. Several weigh-ins on one day spread a little either side, in time order.
+function plotTimes(logs) {
+  const m = new Map();
+  for (let i = 0; i < logs.length;) {
+    let j = i;
+    while (j < logs.length && logs[j].date === logs[i].date) j++;
+    const n = j - i, step = n > 1 ? Math.min(0.22, 0.6 / (n - 1)) * DAY : 0, mid = noonOf(logs[i].date);
+    for (let k = i; k < j; k++) m.set(logs[k].id, mid + (k - i - (n - 1) / 2) * step);
+    i = j;
+  }
+  return m;
+}
+const tOf = (e) => state.pt.get(e.id) ?? e.time;
+
 const byId = (id) => state.logs.find((l) => l.id === id);
 const prevEntry = (e) => state.logs[state.logs.findIndex((l) => l.id === e.id) - 1] || null;
 const dayCount = (d) => state.logs.reduce((n, l) => n + (l.date === d), 0);
@@ -129,6 +144,7 @@ const ICON = {
 async function load() {
   const [logs, programs] = await Promise.all([getAll('entries'), getAll('programs')]);
   state.logs = logs.sort(byOrder);
+  state.pt = plotTimes(state.logs);
   state.programs = programs.sort((a, b) => (a.startDate < b.startDate ? 1 : -1));
   // A program whose planned end date has passed finishes on that date.
   for (const p of state.programs) {
@@ -224,25 +240,31 @@ function period(range, off) {
 let chartSeq = 0;
 // Draws a weight line into `el`. `entries` may include one point either side of the window
 // so the line runs off the edges; only `inRange` points get dots and tooltips.
-function drawChart(el, { entries, inRange, t0, t1, ticks = [], color = 'var(--accent)', target = null, path = null, dots = false, H = 140 }) {
+// `minSpan` (lb) is the smallest weight range the y-axis will show, so day-to-day noise stays
+// small and only real trends look steep. `reset` adds a reset-zoom button for that program id.
+function drawChart(el, { entries, inRange, t0, t1, ticks = [], color = 'var(--accent)', target = null, fitTarget = true, path = null, dots = false, H = 140, minSpan = 8, reset = null }) {
   const W = el.clientWidth || 340;
   const PL = 14, PR = 44, PT = 18, PB = ticks.length ? 26 : 12;
   const plotB = H - PB;
   const X = (t) => PL + ((t - t0) / (t1 - t0)) * (W - PL - PR);
   const tickSVG = ticks.map((k) => `<text class="axis tick" x="${X(k.t).toFixed(1)}" y="${H - 8}" text-anchor="${k.anchor || 'middle'}">${k.label}</text>`).join('');
+  const resetBtn = reset ? `<button class="chart-reset" data-act="chart-reset" data-id="${reset}" aria-label="Reset zoom">Reset</button>` : '';
   el._tip = -1;
   if (!inRange.length) {
     el._pts = [];
     el.innerHTML = `<svg width="${W}" height="${H}" aria-hidden="true">
-      <text class="axis empty" x="${(W - PR + PL) / 2}" y="${plotB / 2 + 6}" text-anchor="middle">No logs</text>${tickSVG}</svg><div class="tip" hidden></div>`;
+      <text class="axis empty" x="${(W - PR + PL) / 2}" y="${plotB / 2 + 6}" text-anchor="middle">No logs</text>${tickSVG}</svg><div class="tip" hidden></div>${resetBtn}`;
     return;
   }
   const vals = inRange.map((e) => toDisp(e.weight));
-  if (target != null) vals.push(toDisp(target));
-  let lo = Math.min(...vals), hi = Math.max(...vals);
-  if (hi - lo < 1) { const m = (hi + lo) / 2; lo = m - 0.5; hi = m + 0.5; }
+  if (target != null && fitTarget) vals.push(toDisp(target));
+  // Centre the data with headroom, never narrower than minSpan, on whole-number bounds.
+  const dLo = Math.min(...vals), dHi = Math.max(...vals);
+  const span = Math.max((dHi - dLo) * 1.5, state.unit === 'lb' ? minSpan : minSpan * KG_PER_LB);
+  const mid = (dHi + dLo) / 2;
+  const lo = Math.floor(mid - span / 2), hi = Math.ceil(mid + span / 2);
   const Y = (v) => PT + ((hi - v) / (hi - lo)) * (plotB - PT);
-  const pts = entries.map((e) => ({ x: X(e.time), y: Y(toDisp(e.weight)), e }));
+  const pts = entries.map((e) => ({ x: X(tOf(e)), y: Y(toDisp(e.weight)), e }));
   const id = ++chartSeq;
   const line = pts.map((p, i) => `${i ? 'L' : 'M'}${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join('');
   const area = `${line}L${pts.at(-1).x.toFixed(1)} ${plotB}L${pts[0].x.toFixed(1)} ${plotB}Z`;
@@ -266,14 +288,16 @@ function drawChart(el, { entries, inRange, t0, t1, ticks = [], color = 'var(--ac
       ${showDots ? inPts.map((p) => `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3" style="fill:${color}"/>`).join('') : ''}
       ${isLatest ? `<circle cx="${lastPt.x}" cy="${lastPt.y}" r="8" style="fill:${color};opacity:.18"/><circle cx="${lastPt.x}" cy="${lastPt.y}" r="3.75" style="fill:${color}"/>` : ''}
     </g>
-    <text class="axis" x="${W - 10}" y="${PT + 4}" text-anchor="end">${hi.toFixed(1)}</text>
-    <text class="axis" x="${W - 10}" y="${plotB + 2}" text-anchor="end">${lo.toFixed(1)}</text>
+    <line x1="${PL}" x2="${W - PR}" y1="${(PT + plotB) / 2}" y2="${(PT + plotB) / 2}" style="stroke:var(--line);stroke-width:1"/>
+    <text class="axis" x="${W - 10}" y="${PT + 4}" text-anchor="end">${hi}</text>
+    <text class="axis" x="${W - 10}" y="${(PT + plotB) / 2 + 4}" text-anchor="end">${((hi + lo) / 2).toFixed((hi + lo) % 2 ? 1 : 0)}</text>
+    <text class="axis" x="${W - 10}" y="${plotB + 2}" text-anchor="end">${lo}</text>
     ${tickSVG}
     <g class="cmark" style="display:none">
       <line y1="0" y2="${plotB}" style="stroke:var(--muted);stroke-width:1;stroke-dasharray:3 3;opacity:.6"/>
       <circle r="5.5" style="fill:var(--text);stroke:var(--surface);stroke-width:2.5"/>
     </g>
-  </svg><div class="tip" hidden></div>`;
+  </svg><div class="tip" hidden></div>${resetBtn}`;
 }
 
 function renderChart() {
@@ -282,9 +306,9 @@ function renderChart() {
   card.hidden = false;
   card.querySelectorAll('#range-seg button').forEach((b) => b.classList.toggle('on', b.dataset.v === state.range));
   const p = period(state.range, state.offset);
-  const inRange = state.logs.filter((l) => l.time >= p.s && l.time < p.e);
-  const before = state.logs.filter((l) => l.time < p.s).at(-1);
-  const after = state.logs.find((l) => l.time >= p.e);
+  const inRange = state.logs.filter((l) => tOf(l) >= p.s && tOf(l) < p.e);
+  const before = state.logs.filter((l) => tOf(l) < p.s).at(-1);
+  const after = state.logs.find((l) => tOf(l) >= p.e);
   $('#chart-label').textContent = p.label;
   $('#chart-chip').innerHTML = inRange.length > 1 ? chip(inRange.at(-1).weight - inRange[0].weight, activeProgram()?.type || null) : '';
   $('[data-act=chart-prev]').disabled = !(state.logs[0].time < p.s);
@@ -292,6 +316,7 @@ function renderChart() {
   drawChart($('#chart'), {
     entries: [before, ...inRange, after].filter(Boolean), inRange, t0: p.s, t1: p.e,
     ticks: p.ticks, dots: state.range !== 'year', H: 150,
+    minSpan: { week: 6, month: 8, year: 15 }[state.range],
   });
 }
 
@@ -308,29 +333,61 @@ function shiftPeriod(dir) {
   return true;
 }
 
-function programChart(el, p) {
+// Full time span of a program's chart. A live program with a planned end shows the whole plan.
+function programSpan(p) {
   const s = programStats(p);
-  // A live program with a planned end shows the whole plan, so the remaining runway is visible.
   const last = !p.endDate && p.planEnd && p.planEnd > s.end ? p.planEnd : s.end;
-  const t0 = parseDay(p.startDate).getTime();
-  const t1 = parseDay(last).getTime() + DAY;
-  const inRange = state.logs.filter((l) => l.date >= p.startDate && l.date <= s.end);
-  const entries = s.base && !inRange.includes(s.base) ? [s.base, ...inRange] : inRange;
+  return { s, last, t0: parseDay(p.startDate).getTime(), t1: parseDay(last).getTime() + DAY };
+}
+
+function programChart(el, p) {
+  const { s, last, t0: F0, t1: F1 } = programSpan(p);
+  // Zoomed window (pinch on the chart), else the whole program.
+  const view = state.pview.get(p.id);
+  const [t0, t1] = view || [F0, F1];
+  const all = state.logs.filter((l) => l.date >= p.startDate && l.date <= s.end);
+  const inRange = all.filter((l) => tOf(l) >= t0 && tOf(l) < t1);
+  const withBase = s.base && !all.includes(s.base) ? [s.base, ...all] : all;
+  // One point either side of the window so the line runs off the edges.
+  const before = withBase.filter((l) => tOf(l) < t0).at(-1);
+  const after = withBase.find((l) => tOf(l) >= t1);
+  const entries = [before, ...inRange, after].filter(Boolean);
   // Goal path: straight line from the starting weight to the target on the planned end date.
   const path = p.planEnd && p.target != null && s.base
-    ? { t0, v0: s.base.weight, t1: parseDay(p.planEnd).getTime() + DAY, v1: p.target } : null;
+    ? { t0: F0, v0: s.base.weight, t1: parseDay(p.planEnd).getTime() + DAY, v1: p.target } : null;
+  const dayLabel = (t) => new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const ticks = view
+    ? [{ t: t0, label: dayLabel(t0 + DAY / 2), anchor: 'start' }, { t: (t0 + t1) / 2, label: dayLabel((t0 + t1) / 2) },
+      { t: t1, label: dayLabel(t1 - DAY / 2), anchor: 'end' }]
+    : [{ t: t0, label: fmtDate(p.startDate), anchor: 'start' },
+      { t: t1, label: last === todayStr() && !p.endDate ? 'Today' : fmtDate(last), anchor: 'end' }];
   drawChart(el, {
-    entries, inRange, t0, t1, color: `var(--${p.type})`, target: p.target, path, H: 130,
-    ticks: [{ t: t0, label: fmtDate(p.startDate), anchor: 'start' },
-      { t: t1, label: last === todayStr() && !p.endDate ? 'Today' : fmtDate(last), anchor: 'end' }],
+    entries, inRange, t0, t1, color: `var(--${p.type})`, target: p.target, fitTarget: !view, path, H: 130,
+    ticks, dots: !!view, minSpan: 8, reset: view ? p.id : null,
   });
 }
+
+const MIN_ZOOM = 3 * DAY;
+function capture(el, id) { try { el.setPointerCapture(id); } catch {} }
 function drawProgramCharts(root = document) {
   root.querySelectorAll('.pchart[data-id]').forEach((el) => {
     const p = state.programs.find((x) => x.id === el.dataset.id);
-    if (p && el.offsetParent) { programChart(el, p); bindChart(el); }
+    if (!p || !el.offsetParent) return;
+    programChart(el, p);
+    bindChart(el, {
+      zoom: {
+        full: () => zoomFull(p),
+        view: () => state.pview.get(p.id) || zoomFull(p),
+        set: (a, b) => {
+          const [F0, F1] = zoomFull(p);
+          if (b - a >= (F1 - F0) * 0.98) state.pview.delete(p.id); else state.pview.set(p.id, [a, b]);
+          programChart(el, p);
+        },
+      },
+    });
   });
 }
+function zoomFull(p) { const { t0, t1 } = programSpan(p); return [t0, t1]; }
 
 /* Chart interaction: tap a point for its weight (tap again / elsewhere to hide);
    swipe sideways on the main chart to move between periods. */
@@ -375,39 +432,89 @@ function hideTip(el) {
   if (mark) mark.style.display = 'none';
 }
 
-function bindChart(el, onSwipe = null) {
+// Gestures on a chart:
+//   tap            → show / hide the weight at the nearest point
+//   swipe sideways → `onSwipe(dir)` (main chart: previous / next period)
+//   pinch          → `zoom` (program charts): zoom the time axis around the fingers
+//   drag sideways  → pan, while zoomed
+// `zoom` = { full(): [t0,t1], view(): [a,b], set(a,b) }.
+function bindChart(el, { onSwipe = null, zoom = null } = {}) {
   if (el._bound) return;
   el._bound = true;
-  let x0 = null, y0 = 0, dx = 0, swiping = false;
+  const ptrs = new Map(); // pointerId → clientX
+  let x0 = null, y0 = 0, dx = 0, mode = null; // mode: null | 'swipe' | 'pan' | 'none' | 'pinch'
+  let pinch0 = null, pan0 = null, raf = 0;
   const svg = () => $('svg', el);
-  el.addEventListener('pointerdown', (e) => { x0 = e.clientX; y0 = e.clientY; dx = 0; swiping = false; });
-  el.addEventListener('pointermove', (e) => {
-    if (x0 == null || !onSwipe) return;
-    dx = e.clientX - x0;
-    if (!swiping && Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(e.clientY - y0)) {
-      swiping = true;
-      el.setPointerCapture?.(e.pointerId);
+  const PLOT_L = 14, PLOT_W = () => el.clientWidth - 14 - 44; // matches drawChart's PL / PR
+  const frac = (clientX) => Math.max(0, Math.min(1, (clientX - el.getBoundingClientRect().left - PLOT_L) / PLOT_W()));
+  const later = (fn) => { cancelAnimationFrame(raf); raf = requestAnimationFrame(fn); };
+  const zoomed = () => { if (!zoom) return false; const [a, b] = zoom.view(), [F0, F1] = zoom.full(); return b - a < (F1 - F0) * 0.98; };
+  const place = (a, w) => { const [F0, F1] = zoom.full(); a = Math.max(F0, Math.min(F1 - w, a)); later(() => zoom.set(a, a + w)); };
+
+  el.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('.chart-reset')) return;
+    ptrs.set(e.pointerId, e.clientX);
+    if (ptrs.size === 2 && zoom) {
+      const xs = [...ptrs.values()], v = zoom.view(), m = (xs[0] + xs[1]) / 2;
+      pinch0 = { d: Math.max(24, Math.abs(xs[0] - xs[1])), v, anchor: v[0] + frac(m) * (v[1] - v[0]) };
+      mode = 'pinch';
       hideTip(el);
+      for (const id of ptrs.keys()) capture(el, id);
+      return;
     }
-    if (swiping && svg()) svg().style.transform = `translateX(${dx * 0.5}px)`;
+    if (ptrs.size === 1) { x0 = e.clientX; y0 = e.clientY; dx = 0; mode = null; pan0 = zoom ? zoom.view() : null; }
   });
-  el.addEventListener('pointerup', (e) => {
+
+  el.addEventListener('pointermove', (e) => {
+    if (!ptrs.has(e.pointerId)) return;
+    ptrs.set(e.pointerId, e.clientX);
+    if (mode === 'pinch') {
+      const xs = [...ptrs.values()];
+      if (xs.length < 2) return;
+      const [F0, F1] = zoom.full();
+      const d = Math.max(24, Math.abs(xs[0] - xs[1]));
+      const w = Math.min(F1 - F0, Math.max(MIN_ZOOM, (pinch0.v[1] - pinch0.v[0]) * (pinch0.d / d)));
+      place(pinch0.anchor - frac((xs[0] + xs[1]) / 2) * w, w); // keep the date under the fingers put
+      return;
+    }
+    if (x0 == null || mode === 'pinched') return;
+    dx = e.clientX - x0;
+    if (!mode && Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(e.clientY - y0)) {
+      mode = zoomed() ? 'pan' : onSwipe ? 'swipe' : 'none';
+      if (mode !== 'none') { capture(el, e.pointerId); hideTip(el); }
+    }
+    if (mode === 'swipe' && svg()) svg().style.transform = `translateX(${dx * 0.5}px)`;
+    if (mode === 'pan') { const w = pan0[1] - pan0[0]; place(pan0[0] - (dx / PLOT_W()) * w, w); }
+  });
+
+  const up = (e, cancelled) => {
+    if (!ptrs.has(e.pointerId)) return;
+    ptrs.delete(e.pointerId);
+    if (mode === 'pinch' || mode === 'pinched') {
+      // Ignore the remaining finger until every finger is up.
+      mode = ptrs.size ? 'pinched' : null;
+      if (!ptrs.size) x0 = null;
+      return;
+    }
     if (x0 == null) return;
     x0 = null;
-    if (swiping) {
-      swiping = false;
+    const m = mode;
+    mode = null;
+    if (m === 'swipe') {
       const s = svg();
-      if (!(Math.abs(dx) > 50 && onSwipe(dx > 0 ? -1 : 1)) && s) {
+      if (!(cancelled === false && Math.abs(dx) > 50 && onSwipe(dx > 0 ? -1 : 1)) && s) {
         s.animate([{ transform: s.style.transform }, { transform: 'none' }], { duration: 180, easing: 'ease-out' });
       }
       if (s) s.style.transform = '';
       return;
     }
+    if (m || cancelled) return; // a pan / sideways drag, or the page scrolled
     const i = nearestPoint(el, e.clientX);
     if (i < 0) return;
     if (i === el._tip) hideTip(el); else showTip(el, i);
-  });
-  el.addEventListener('pointercancel', () => { x0 = null; swiping = false; if (svg()) svg().style.transform = ''; });
+  };
+  el.addEventListener('pointerup', (e) => up(e, false));
+  el.addEventListener('pointercancel', (e) => { up(e, true); if (svg()) svg().style.transform = ''; });
 }
 
 document.addEventListener('pointerdown', (e) => {
@@ -1038,18 +1145,145 @@ function exitPick(picked) {
 
 /* ---------------- photo viewer ---------------- */
 
+// Full-screen photos. All touch handling is ours (touch-action: none), since the page itself
+// can't zoom: pinch / double-tap to zoom, drag to pan when zoomed, swipe sideways for the
+// next photo, swipe down to close.
 const viewer = $('#viewer');
-function openViewer(blobs, i) {
+function closeViewer() { viewer.classList.remove('open', 'zoomed'); }
+
+function openViewer(blobs, start) {
   viewer.innerHTML = `<button class="viewer-close" aria-label="Close">×</button>
-    <div class="viewer-track">${blobs.map((b) => `<img src="${blobURL(b)}" alt="">`).join('')}</div>
-    ${blobs.length > 1 ? `<div class="viewer-count">${i + 1} / ${blobs.length}</div>` : ''}`;
+    <div class="viewer-track">${blobs.map((b) => `<div class="slot"><img src="${blobURL(b)}" alt="" draggable="false"></div>`).join('')}</div>
+    ${blobs.length > 1 ? `<div class="viewer-count"></div>` : ''}`;
   viewer.classList.add('open');
+  viewer.style.background = '';
   const track = $('.viewer-track', viewer);
-  track.scrollLeft = i * track.clientWidth;
+  const slots = [...viewer.querySelectorAll('.slot')];
   const count = $('.viewer-count', viewer);
-  if (count) track.onscroll = () => { count.textContent = `${Math.round(track.scrollLeft / track.clientWidth) + 1} / ${blobs.length}`; };
+  let cur = start;
+  // The strip of photos slides with a transform (smooth on iOS, no scroll snapping to fight).
+  const setX = (x, animate) => {
+    track.style.transition = animate ? 'transform .28s cubic-bezier(.2,.9,.25,1)' : 'none';
+    track.style.transform = `translateX(${x}px)`;
+  };
+  const go = (i, animate) => {
+    const prev = cur;
+    cur = Math.max(0, Math.min(slots.length - 1, i));
+    if (prev !== cur) slots[prev]._reset();
+    setX(-cur * viewer.clientWidth, animate);
+    if (count) count.textContent = `${cur + 1} / ${slots.length}`;
+  };
+  slots.forEach((slot) => zoomable(slot, {
+    // Resist at the first / last photo.
+    swipeX: (dx) => setX(-cur * viewer.clientWidth + ((cur === 0 && dx > 0) || (cur === slots.length - 1 && dx < 0) ? dx / 3 : dx), false),
+    swipeEnd: (dx) => go(cur + (dx < -50 ? 1 : dx > 50 ? -1 : 0), true),
+  }));
+  go(start, false);
 }
-viewer.onclick = (e) => { if (e.target.tagName !== 'IMG' || e.target.closest('.viewer-close')) viewer.classList.remove('open'); };
+viewer.addEventListener('click', (e) => { if (e.target.closest('.viewer-close')) closeViewer(); });
+
+function zoomable(slot, { swipeX, swipeEnd }) {
+  const img = $('img', slot);
+  const MAX = 5;
+  let s = 1, tx = 0, ty = 0; // transform-origin is 0 0: screen = t + s * content
+  let g = null, moved = false, lastTap = 0, tap = [0, 0];
+  const ptrs = new Map(); // pointerId → [x, y] in slot coordinates
+  const W = () => slot.clientWidth, H = () => slot.clientHeight;
+  // Measure against the (fixed) viewer, not the slot: the slot slides with the finger during a
+  // swipe, which would feed the movement back into itself. The current slot sits at the
+  // viewer's origin, so zoom math is unaffected.
+  const local = (e) => { const r = viewer.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  const apply = (animate) => {
+    s = Math.max(1, Math.min(MAX, s));
+    tx = Math.min(0, Math.max(W() - W() * s, tx));
+    ty = Math.min(0, Math.max(H() - H() * s, ty));
+    img.style.transition = animate ? 'transform .25s ease' : 'none';
+    img.style.transform = `translate(${tx}px, ${ty}px) scale(${s})`;
+    viewer.classList.toggle('zoomed', s > 1.01);
+  };
+  slot._reset = () => { s = 1; tx = 0; ty = 0; apply(false); };
+  const startPinch = () => {
+    const [[ax, ay], [bx, by]] = [...ptrs.values()];
+    g = { type: 'pinch', d: Math.max(10, Math.hypot(ax - bx, ay - by)), mx: (ax + bx) / 2, my: (ay + by) / 2, s, tx, ty };
+  };
+  const startOne = ([x, y]) => { g = s > 1.01 ? { type: 'pan', x, y, tx, ty } : { type: 'swipe', x, y, dir: null }; };
+
+  slot.addEventListener('pointerdown', (e) => {
+    capture(slot, e.pointerId);
+    ptrs.set(e.pointerId, local(e));
+    moved = false;
+    if (ptrs.size === 2) {
+      if (g?.type === 'swipe') { swipeEnd(0); img.style.transform = `translate(${tx}px, ${ty}px) scale(${s})`; viewer.style.background = ''; }
+      startPinch();
+    } else if (ptrs.size === 1) startOne(ptrs.get(e.pointerId));
+  });
+
+  slot.addEventListener('pointermove', (e) => {
+    if (!ptrs.has(e.pointerId) || !g) return;
+    const p = local(e);
+    ptrs.set(e.pointerId, p);
+    if (g.type === 'pinch' && ptrs.size >= 2) {
+      const [[ax, ay], [bx, by]] = [...ptrs.values()];
+      const ns = Math.max(1, Math.min(MAX, g.s * (Math.hypot(ax - bx, ay - by) / g.d)));
+      const mx = (ax + bx) / 2, my = (ay + by) / 2;
+      // Keep the spot that was under the fingers under the fingers.
+      tx = mx - ((g.mx - g.tx) * ns) / g.s;
+      ty = my - ((g.my - g.ty) * ns) / g.s;
+      s = ns;
+      moved = true;
+      apply(false);
+    } else if (g.type === 'pan') {
+      tx = g.tx + p[0] - g.x;
+      ty = g.ty + p[1] - g.y;
+      if (Math.hypot(p[0] - g.x, p[1] - g.y) > 6) moved = true;
+      apply(false);
+    } else if (g.type === 'swipe') {
+      const dx = p[0] - g.x, dy = p[1] - g.y;
+      if (!g.dir && Math.hypot(dx, dy) > 8) g.dir = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
+      if (g.dir) moved = true;
+      if (g.dir === 'x') swipeX(dx);
+      if (g.dir === 'y' && dy > 0) {
+        img.style.transition = 'none';
+        img.style.transform = `translateY(${dy}px) scale(${1 - Math.min(dy, 300) / 1500})`;
+        viewer.style.background = `rgba(0,0,0,${1 - Math.min(dy, 300) / 400})`;
+      }
+    }
+  });
+
+  const end = (e) => {
+    if (!ptrs.has(e.pointerId)) return;
+    const p = ptrs.get(e.pointerId);
+    ptrs.delete(e.pointerId);
+    if (g?.type === 'pinch') {
+      if (s < 1.05) { s = 1; tx = 0; ty = 0; apply(true); }
+      g = null;
+      if (ptrs.size === 1) startOne([...ptrs.values()][0]); // carry on with the finger left down
+      return;
+    }
+    if (g?.type === 'swipe') {
+      const dx = p[0] - g.x, dy = p[1] - g.y;
+      if (g.dir === 'x') swipeEnd(dx);
+      if (g.dir === 'y') {
+        if (dy > 110 && e.type === 'pointerup') { closeViewer(); g = null; return; }
+        img.style.transition = 'transform .2s ease';
+        img.style.transform = 'none';
+        viewer.style.background = '';
+      }
+    }
+    g = null;
+    // Double-tap: zoom to 2.5× on that spot, or back out.
+    if (!moved && e.type === 'pointerup') {
+      const now = Date.now();
+      if (now - lastTap < 320 && Math.hypot(p[0] - tap[0], p[1] - tap[1]) < 40) {
+        lastTap = 0;
+        if (s > 1.01) { s = 1; tx = 0; ty = 0; } else { s = 2.5; tx = p[0] - p[0] * s; ty = p[1] - p[1] * s; }
+        apply(true);
+      } else { lastTap = now; tap = p; }
+    }
+  };
+  slot.addEventListener('pointerup', end);
+  slot.addEventListener('pointercancel', end);
+}
 
 /* ---------------- backup ---------------- */
 
@@ -1102,7 +1336,7 @@ $('#range-seg').onclick = (e) => {
   savePref('range', state.range);
   renderChart();
 };
-bindChart($('#chart'), shiftPeriod);
+bindChart($('#chart'), { onSwipe: shiftPeriod });
 
 document.addEventListener('click', async (e) => {
   const el = e.target.closest('[data-act]');
@@ -1115,6 +1349,12 @@ document.addEventListener('click', async (e) => {
     case 'close': closeSheet(); break;
     case 'settings': openSettings(); break;
     case 'unit': setUnit(state.unit === 'lb' ? 'kg' : 'lb'); break;
+    case 'chart-reset': {
+      const p = state.programs.find((x) => x.id === id);
+      state.pview.delete(id);
+      if (p) programChart(el.closest('.pchart'), p);
+      break;
+    }
     case 'chart-prev': shiftPeriod(-1); break;
     case 'chart-next': shiftPeriod(1); break;
     case 'toggle': {
@@ -1163,7 +1403,7 @@ document.addEventListener('click', async (e) => {
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
-    if (viewer.classList.contains('open')) viewer.classList.remove('open');
+    if (viewer.classList.contains('open')) closeViewer();
     else if (state.pick && !document.body.classList.contains('sheet-open')) exitPick(null);
     else closeSheet();
   }

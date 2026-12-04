@@ -100,7 +100,12 @@ button.unit { padding: 4px 2px; }
 .nav:disabled { opacity: .2; cursor: default; background: none; }
 .chart .tick { font-size: 10.5px; }
 .chart .empty { font-size: 13px; }
-.pchart { margin: -4px -18px 14px; }
+.pchart { margin: -4px -18px 14px; position: relative; }
+.chart-reset {
+  position: absolute; top: 4px; left: 14px; z-index: 2;
+  height: 26px; padding: 0 10px; border-radius: 99px; font-size: 12px; font-weight: 650;
+  background: var(--surface2); color: var(--text); box-shadow: 0 2px 8px rgba(0, 0, 0, .35);
+}
 .chart svg { display: block; }
 .chart .axis { fill: var(--dim); font-size: 10px; font-weight: 600; }
 
@@ -304,8 +309,10 @@ body.sheet-open .sheet { transform: none; }
 /* ---------- photo viewer ---------- */
 .viewer { position: fixed; inset: 0; z-index: 40; background: #000; display: none; }
 .viewer.open { display: block; animation: fade .18s; }
-.viewer-track { display: flex; width: 100%; height: 100%; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; }
-.viewer-track::-webkit-scrollbar { display: none; }
-.viewer-track img { flex: none; width: 100%; height: 100%; object-fit: contain; scroll-snap-align: center; }
+.viewer { overflow: hidden; }
+.viewer-track { display: flex; width: 100%; height: 100%; will-change: transform; }
+.viewer .slot { flex: none; width: 100%; height: 100%; overflow: hidden; touch-action: none; }
+.viewer .slot img { display: block; width: 100%; height: 100%; object-fit: contain; transform-origin: 0 0; will-change: transform; }
+.viewer.zoomed .viewer-count { opacity: 0; }
 .viewer-close { position: absolute; top: calc(env(safe-area-inset-top) + 12px); right: 14px; width: 40px; height: 40px; border-radius: 50%; background: rgba(40, 40, 46, .8); font-size: 22px; display: grid; place-items: center; z-index: 1; }
 .viewer-count { position: absolute; bottom: calc(env(safe-area-inset-bottom) + 18px); left: 0; right: 0; text-align: center; color: var(--muted); font-size: 13px; font-weight: 600; }
