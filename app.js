@@ -241,8 +241,10 @@ let chartSeq = 0;
 // Draws a weight line into `el`. `entries` may include one point either side of the window
 // so the line runs off the edges; only `inRange` points get dots and tooltips.
 // `minSpan` (lb) is the smallest weight range the y-axis will show, so day-to-day noise stays
-// small and only real trends look steep. `reset` adds a reset-zoom button for that program id.
-function drawChart(el, { entries, inRange, t0, t1, ticks = [], color = 'var(--accent)', target = null, fitTarget = true, path = null, dots = false, H = 140, minSpan = 8, reset = null }) {
+// small and only real trends look steep. `fitTarget` (0–1) is how much the target line pulls the
+// scale toward itself. `snap` rounds the scale to whole units (off while zooming, so it glides).
+// `reset` adds a reset-zoom button for that program id.
+function drawChart(el, { entries, inRange, t0, t1, ticks = [], color = 'var(--accent)', target = null, fitTarget = 1, snap = true, path = null, dots = false, H = 140, minSpan = 8, reset = null }) {
   const W = el.clientWidth || 340;
   const PL = 14, PR = 44, PT = 18, PB = ticks.length ? 26 : 12;
   const plotB = H - PB;
@@ -256,13 +258,33 @@ function drawChart(el, { entries, inRange, t0, t1, ticks = [], color = 'var(--ac
       <text class="axis empty" x="${(W - PR + PL) / 2}" y="${plotB / 2 + 6}" text-anchor="middle">No logs</text>${tickSVG}</svg><div class="tip" hidden></div>${resetBtn}`;
     return;
   }
+  // Fit the scale to the line as drawn: the dots on screen plus where the line crosses the left
+  // and right edges. As a dot slides off the edge the crossing point takes over from it, so the
+  // range changes continuously instead of jumping when a point leaves the window.
   const vals = inRange.map((e) => toDisp(e.weight));
-  if (target != null && fitTarget) vals.push(toDisp(target));
-  // Centre the data with headroom, never narrower than minSpan, on whole-number bounds.
-  const dLo = Math.min(...vals), dHi = Math.max(...vals);
+  const lineAt = (t) => {
+    for (let i = 1; i < entries.length; i++) {
+      const ta = tOf(entries[i - 1]), tb = tOf(entries[i]);
+      if (ta <= t && t <= tb) {
+        const va = toDisp(entries[i - 1].weight), vb = toDisp(entries[i].weight);
+        return va + (vb - va) * ((t - ta) / (tb - ta || 1));
+      }
+    }
+    return null;
+  };
+  for (const t of [t0, t1]) { const v = lineAt(t); if (v != null) vals.push(v); }
+  let dLo = Math.min(...vals), dHi = Math.max(...vals);
+  if (target != null && fitTarget > 0) {
+    const tv = toDisp(target);
+    dLo += (Math.min(dLo, tv) - dLo) * fitTarget;
+    dHi += (Math.max(dHi, tv) - dHi) * fitTarget;
+  }
+  // Centre the data with headroom, never narrower than minSpan.
   const span = Math.max((dHi - dLo) * 1.5, state.unit === 'lb' ? minSpan : minSpan * KG_PER_LB);
   const mid = (dHi + dLo) / 2;
-  const lo = Math.floor(mid - span / 2), hi = Math.ceil(mid + span / 2);
+  const lo = snap ? Math.floor(mid - span / 2) : mid - span / 2;
+  const hi = snap ? Math.ceil(mid + span / 2) : mid + span / 2;
+  const label = (v) => (snap ? v.toFixed(Number.isInteger(v) ? 0 : 1) : v.toFixed(1));
   const Y = (v) => PT + ((hi - v) / (hi - lo)) * (plotB - PT);
   const pts = entries.map((e) => ({ x: X(tOf(e)), y: Y(toDisp(e.weight)), e }));
   const id = ++chartSeq;
@@ -288,9 +310,9 @@ function drawChart(el, { entries, inRange, t0, t1, ticks = [], color = 'var(--ac
       ${showDots ? inPts.map((p) => `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3" style="fill:${color}"/>`).join('') : ''}
       ${isLatest ? `<circle cx="${lastPt.x}" cy="${lastPt.y}" r="8" style="fill:${color};opacity:.18"/><circle cx="${lastPt.x}" cy="${lastPt.y}" r="3.75" style="fill:${color}"/>` : ''}
     </g>
-    <text class="axis" x="${W - 10}" y="${PT + 4}" text-anchor="end">${hi}</text>
-    <text class="axis" x="${W - 10}" y="${(PT + plotB) / 2 + 4}" text-anchor="end">${((hi + lo) / 2).toFixed((hi + lo) % 2 ? 1 : 0)}</text>
-    <text class="axis" x="${W - 10}" y="${plotB + 2}" text-anchor="end">${lo}</text>
+    <text class="axis" x="${W - 10}" y="${PT + 4}" text-anchor="end">${label(hi)}</text>
+    <text class="axis" x="${W - 10}" y="${(PT + plotB) / 2 + 4}" text-anchor="end">${label((hi + lo) / 2)}</text>
+    <text class="axis" x="${W - 10}" y="${plotB + 2}" text-anchor="end">${label(lo)}</text>
     ${tickSVG}
     <g class="cmark" style="display:none">
       <line y1="0" y2="${plotB}" style="stroke:var(--muted);stroke-width:1;stroke-dasharray:3 3;opacity:.6"/>
@@ -360,9 +382,13 @@ function programChart(el, p) {
       { t: t1, label: dayLabel(t1 - DAY / 2), anchor: 'end' }]
     : [{ t: t0, label: fmtDate(p.startDate), anchor: 'start' },
       { t: t1, label: last === todayStr() && !p.endDate ? 'Today' : fmtDate(last), anchor: 'end' }];
+  // How far zoomed in: 1 = whole program. The target line's pull on the scale fades out over the
+  // first part of a zoom rather than vanishing on the first frame.
+  const z = (t1 - t0) / (F1 - F0);
   drawChart(el, {
-    entries, inRange, t0, t1, color: `var(--${p.type})`, target: p.target, fitTarget: !view, path, H: 130,
-    ticks, dots: !!view, minSpan: 8, reset: view ? p.id : null,
+    entries, inRange, t0, t1, color: `var(--${p.type})`, target: p.target, path, H: 130, ticks,
+    fitTarget: Math.max(0, Math.min(1, (z - 0.35) / 0.6)),
+    snap: false, dots: inRange.length <= 31, minSpan: 8, reset: view ? p.id : null,
   });
 }
 
