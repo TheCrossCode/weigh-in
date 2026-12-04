@@ -288,7 +288,6 @@ function drawChart(el, { entries, inRange, t0, t1, ticks = [], color = 'var(--ac
       ${showDots ? inPts.map((p) => `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3" style="fill:${color}"/>`).join('') : ''}
       ${isLatest ? `<circle cx="${lastPt.x}" cy="${lastPt.y}" r="8" style="fill:${color};opacity:.18"/><circle cx="${lastPt.x}" cy="${lastPt.y}" r="3.75" style="fill:${color}"/>` : ''}
     </g>
-    <line x1="${PL}" x2="${W - PR}" y1="${(PT + plotB) / 2}" y2="${(PT + plotB) / 2}" style="stroke:var(--line);stroke-width:1"/>
     <text class="axis" x="${W - 10}" y="${PT + 4}" text-anchor="end">${hi}</text>
     <text class="axis" x="${W - 10}" y="${(PT + plotB) / 2 + 4}" text-anchor="end">${((hi + lo) / 2).toFixed((hi + lo) % 2 ? 1 : 0)}</text>
     <text class="axis" x="${W - 10}" y="${plotB + 2}" text-anchor="end">${lo}</text>
